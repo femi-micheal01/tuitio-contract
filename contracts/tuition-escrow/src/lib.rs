@@ -26,6 +26,9 @@
 //! A suspended institution's attested term therefore cannot be released. The
 //! sponsor disputes it and the admin refunds — funds are never stranded.
 
+#[cfg(test)]
+extern crate std;
+
 mod errors;
 mod events;
 mod registry;
@@ -132,12 +135,6 @@ impl TuitionEscrow {
             .checked_mul(i128::from(terms_total))
             .ok_or(EscrowError::Overflow)?;
 
-        token::TokenClient::new(&env, &token_id).transfer(
-            &sponsor,
-            env.current_contract_address(),
-            &total,
-        );
-
         let grant_id: u64 = env
             .storage()
             .instance()
@@ -154,11 +151,19 @@ impl TuitionEscrow {
             status: GrantStatus::Active,
             created_at: env.ledger().timestamp(),
         };
+        // Effects before interaction: record the grant before calling the
+        // token. A trap rolls every write back.
         Self::put_grant(&env, grant_id, &grant);
         env.storage()
             .instance()
             .set(&DataKey::NextGrantId, &(grant_id + 1));
         Self::bump_instance(&env);
+
+        token::TokenClient::new(&env, &token_id).transfer(
+            &sponsor,
+            env.current_contract_address(),
+            &total,
+        );
 
         events::GrantCreated {
             grant_id,
@@ -181,11 +186,15 @@ impl TuitionEscrow {
     /// Terms must be attested in order, so an institution cannot claim term 5
     /// while term 2 is unresolved.
     ///
-    /// Authorises: the grant's `institution` address.
+    /// Authorises: the grant's `institution` address, or the delegate it
+    /// nominated with [`Self::set_attester`] when a delegation is active.
     pub fn attest_term(env: Env, grant_id: u64, term_index: u32) -> Result<(), EscrowError> {
         let config = Self::config(&env)?;
         let grant = Self::get_grant_or_err(&env, grant_id)?;
-        grant.institution.require_auth();
+        match Self::attester_of(&env, &grant.institution) {
+            Some(attester) => attester.require_auth(),
+            None => grant.institution.require_auth(),
+        }
 
         Self::require_active(&grant)?;
         Self::require_in_range(&grant, term_index)?;
@@ -215,6 +224,56 @@ impl TuitionEscrow {
         Ok(())
     }
 
+    /// Nominates a third-party attester for `institution`.
+    ///
+    /// While a delegate is set it is the only address that can call
+    /// [`Self::attest_term`] for grants naming `institution`. The delegate has
+    /// no other escrow powers: it cannot release, cancel, or dispute, and it
+    /// never gets access to the payout address. The institution keeps the
+    /// ability to revoke the delegation at any time.
+    ///
+    /// Authorises: `institution`.
+    pub fn set_attester(
+        env: Env,
+        institution: Address,
+        attester: Address,
+    ) -> Result<(), EscrowError> {
+        Self::config(&env)?;
+        institution.require_auth();
+
+        let key = DataKey::Attester(institution.clone());
+        env.storage().persistent().set(&key, &attester);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ENTRY_TTL_THRESHOLD, ENTRY_TTL_EXTEND);
+
+        events::AttesterDelegated {
+            institution,
+            attester,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Revokes any attester delegation for `institution`, restoring the
+    /// institution's own authority to attest. Traps with `NoAttester` when no
+    /// delegation is active.
+    ///
+    /// Authorises: `institution`.
+    pub fn revoke_attester(env: Env, institution: Address) -> Result<(), EscrowError> {
+        Self::config(&env)?;
+        institution.require_auth();
+
+        let key = DataKey::Attester(institution.clone());
+        if !env.storage().persistent().has(&key) {
+            return Err(EscrowError::NoAttester);
+        }
+        env.storage().persistent().remove(&key);
+
+        events::AttesterRevoked { institution }.publish(&env);
+        Ok(())
+    }
+
     /// Pays one attested term to the institution's payout address.
     ///
     /// Permissionless on purpose: once the dispute window has elapsed without
@@ -238,11 +297,13 @@ impl TuitionEscrow {
         }
 
         let payout = RegistryClient::new(&env, &config.registry).payout_of(&grant.institution);
-        Self::pay(&env, &grant.token, &payout, grant.term_amount);
-
+        // Checks-effects-interactions: persist the settled state before the
+        // token transfer, so a reentrant call cannot observe the term as still
+        // owed. A trap rolls the writes back.
         term.status = TermStatus::Released;
         Self::put_term(&env, grant_id, term_index, &term);
         Self::advance(&env, grant_id, &mut grant);
+        Self::pay(&env, &grant.token, &payout, grant.term_amount);
 
         events::TermReleased {
             grant_id,
@@ -304,10 +365,11 @@ impl TuitionEscrow {
                 _ => continue,
             };
 
-            Self::pay(&env, &grant.token, &payout, grant.term_amount);
+            // Effects before interaction, matching `release_term`.
             term.status = TermStatus::Released;
             Self::put_term(&env, grant_id, term_index, &term);
             Self::advance(&env, grant_id, &mut grant);
+            Self::pay(&env, &grant.token, &payout, grant.term_amount);
 
             events::TermReleased {
                 grant_id,
@@ -378,11 +440,15 @@ impl TuitionEscrow {
 
         if release {
             let payout = RegistryClient::new(&env, &config.registry).payout_of(&grant.institution);
-            Self::pay(&env, &grant.token, &payout, grant.term_amount);
             term.status = TermStatus::Released;
+            Self::put_term(&env, grant_id, term_index, &term);
+            Self::advance(&env, grant_id, &mut grant);
+            Self::pay(&env, &grant.token, &payout, grant.term_amount);
         } else {
-            Self::pay(&env, &grant.token, &grant.sponsor, grant.term_amount);
             term.status = TermStatus::Refunded;
+            Self::put_term(&env, grant_id, term_index, &term);
+            Self::advance(&env, grant_id, &mut grant);
+            Self::pay(&env, &grant.token, &grant.sponsor, grant.term_amount);
             events::TermRefunded {
                 grant_id,
                 term_index,
@@ -391,8 +457,6 @@ impl TuitionEscrow {
             }
             .publish(&env);
         }
-        Self::put_term(&env, grant_id, term_index, &term);
-        Self::advance(&env, grant_id, &mut grant);
 
         events::DisputeResolved {
             grant_id,
@@ -430,12 +494,14 @@ impl TuitionEscrow {
             .checked_mul(i128::from(remaining_terms))
             .ok_or(EscrowError::Overflow)?;
 
+        // Effects before interaction: close the grant before refunding, so a
+        // reentrant cancel or sweep sees it as already cancelled.
+        grant.status = GrantStatus::Cancelled;
+        Self::put_grant(&env, grant_id, &grant);
+
         if refund > 0 {
             Self::pay(&env, &grant.token, &grant.sponsor, refund);
         }
-
-        grant.status = GrantStatus::Cancelled;
-        Self::put_grant(&env, grant_id, &grant);
 
         events::GrantCancelled {
             grant_id,
@@ -535,6 +601,11 @@ impl TuitionEscrow {
             .ok_or(EscrowError::Overflow)
     }
 
+    /// Current attester delegate for `institution`, if one is set.
+    pub fn get_attester(env: Env, institution: Address) -> Option<Address> {
+        Self::attester_of(&env, &institution)
+    }
+
     pub fn get_config(env: Env) -> Result<Config, EscrowError> {
         Self::config(&env)
     }
@@ -553,6 +624,17 @@ impl TuitionEscrow {
             .instance()
             .get(&DataKey::Config)
             .ok_or(EscrowError::NotInitialized)
+    }
+
+    fn attester_of(env: &Env, institution: &Address) -> Option<Address> {
+        let key = DataKey::Attester(institution.clone());
+        let attester: Option<Address> = env.storage().persistent().get(&key);
+        if attester.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, ENTRY_TTL_THRESHOLD, ENTRY_TTL_EXTEND);
+        }
+        attester
     }
 
     fn require_active(grant: &Grant) -> Result<(), EscrowError> {

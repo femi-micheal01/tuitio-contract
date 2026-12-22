@@ -104,6 +104,23 @@ pub struct GrantCompleted {
     pub terms_total: u32,
 }
 
+/// An institution delegated attestation authority to a third party.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttesterDelegated {
+    #[topic]
+    pub institution: Address,
+    pub attester: Address,
+}
+
+/// An institution revoked its delegated attester.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttesterRevoked {
+    #[topic]
+    pub institution: Address,
+}
+
 /// The escrow was configured. Records the registry it trusts and the dispute
 /// window it enforces, so both are auditable from the event log alone.
 #[contractevent]

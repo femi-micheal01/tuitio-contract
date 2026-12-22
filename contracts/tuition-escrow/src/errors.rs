@@ -40,4 +40,6 @@ pub enum EscrowError {
     InvalidDisputeWindow = 17,
     /// More grants were passed to `sweep` than one transaction can settle.
     BatchTooLarge = 18,
+    /// The institution has no attester delegation to revoke.
+    NoAttester = 19,
 }
