@@ -119,6 +119,12 @@ pub struct AttesterDelegated {
 pub struct AttesterRevoked {
     #[topic]
     pub institution: Address,
+/// A completed or cancelled grant record was removed from persistent storage.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GrantPruned {
+    #[topic]
+    pub grant_id: u64,
 }
 
 /// The escrow was configured. Records the registry it trusts and the dispute
