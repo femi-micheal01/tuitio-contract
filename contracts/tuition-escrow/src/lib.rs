@@ -48,11 +48,11 @@ mod version_test;
 pub use errors::EscrowError;
 pub use registry::{RegistryClient, RegistryInterface};
 pub use types::{
-    Config, DataKey, Grant, GrantStatus, Term, TermCounts, TermStatus, CONTRACT_VERSION,
-    MAX_EVIDENCE_HASH_LEN, MAX_PAGE,
+    Config, DataKey, Grant, GrantStatus, PendingUpgrade, Term, TermCounts, TermStatus,
+    CONTRACT_VERSION, MAX_EVIDENCE_HASH_LEN, MAX_PAGE,
 };
 
-use soroban_sdk::{contract, contractimpl, token, Address, Env, String, Vec};
+use soroban_sdk::{contract, contractimpl, token, Address, BytesN, Env, String, Vec};
 
 const DAY_IN_LEDGERS: u32 = 17_280;
 const INSTANCE_TTL_THRESHOLD: u32 = DAY_IN_LEDGERS * 30;
@@ -69,6 +69,10 @@ const ENTRY_TTL_THRESHOLD: u32 = DAY_IN_LEDGERS * 30;
 const ENTRY_TTL_EXTEND: u32 = DAY_IN_LEDGERS * 90;
 /// Maximum grants a single prune call will inspect.
 const MAX_PRUNE: u32 = 20;
+
+/// Delay between proposing and applying an upgrade: a week for a sponsor who
+/// objects to see the proposal and cancel their grant first.
+pub const UPGRADE_TIMELOCK_SECS: u64 = 7 * 24 * 60 * 60;
 
 const HOUR_IN_SECONDS: u64 = 60 * 60;
 const DAY_IN_SECONDS: u64 = 24 * HOUR_IN_SECONDS;
@@ -155,6 +159,12 @@ assert_eq!(escrow.get_config().dispute_window, 604_800);
     /// so a grant is fully collateralised from the moment it exists. A sponsor
     /// cannot promise money it does not have.
     ///
+    /// `token_id` must be a deployed contract answering the SEP-41 token
+    /// interface; a non-contract or non-token address fails fast with
+    /// [`EscrowError::InvalidToken`] before any funds move or state is
+    /// written. That check proves the address is a token contract, not
+    /// that the token is trustworthy — sponsors still choose the asset.
+    ///
     /// `dispute_window` optionally overrides the contract-wide default set at
     /// [`Self::initialize`] for this grant. When `Some(seconds)`, it must fall
     /// within [`MIN_DISPUTE_WINDOW`]..=[`MAX_DISPUTE_WINDOW`] (1 hour to 90
@@ -235,6 +245,8 @@ assert_eq!(escrow.locked_amount(&grant_id), 200_0000000);
             return Err(EscrowError::InstitutionNotVerified);
         }
 
+        Self::validate_token(&env, &token_id)?;
+
         let total = term_amount
             .checked_mul(i128::from(terms_total))
             .ok_or(EscrowError::Overflow)?;
@@ -303,6 +315,9 @@ assert_eq!(escrow.locked_amount(&grant_id), 200_0000000);
     /// nominated with [`Self::set_attester`] when a delegation is active.
     pub fn attest_term(env: Env, grant_id: u64, term_index: u32) -> Result<(), EscrowError> {
     /// Authorises: the grant's `institution` address.
+    /// Authorises: the institution's operator key in the registry, which
+    /// starts as the institution address and can rotate without touching
+    /// the payout address.
     #[cfg_attr(
         not(target_family = "wasm"),
         doc = r#"
@@ -340,12 +355,15 @@ assert_eq!(escrow.get_term(&grant_id, &0).status, TermStatus::Attested);
         term_index: u32,
         evidence_hash: Option<String>,
     ) -> Result<(), EscrowError> {
-        Self::config(&env)?;
+        let config = Self::config(&env)?;
         let grant = Self::get_grant_or_err(&env, grant_id)?;
         match Self::attester_of(&env, &grant.institution) {
             Some(attester) => attester.require_auth(),
             None => grant.institution.require_auth(),
         }
+        RegistryClient::new(&env, &config.registry)
+            .operator_of(&grant.institution)
+            .require_auth();
 
         if let Some(hash) = &evidence_hash {
             if hash.is_empty() || hash.len() > MAX_EVIDENCE_HASH_LEN {
@@ -1015,7 +1033,10 @@ assert_eq!(pruned, 1);
     }
 
     /// Creates a grant in which term `i` holds `amounts[i]` of `tokens[i]`.
-    /// The grant record shows the first term's token and amount.
+    /// The grant record shows the first term's token and amount. Every token
+    /// is validated as a deployed SEP-41 contract (see
+    /// [`Self::create_grant`]) before any transfer, so one invalid token
+    /// rejects the whole grant with [`EscrowError::InvalidToken`].
     ///
     /// Authorises: `sponsor`.
     pub fn create_multi_token_grant(
@@ -1036,6 +1057,9 @@ assert_eq!(pruned, 1);
         }
         if !RegistryClient::new(&env, &config.registry).is_verified(&institution) {
             return Err(EscrowError::InstitutionNotVerified);
+        }
+        for token_id in tokens.iter() {
+            Self::validate_token(&env, &token_id)?;
         }
 
         let grant_id = Self::next_grant_id(env.clone());
@@ -1103,7 +1127,8 @@ assert_eq!(pruned, 1);
     /// rest stays locked and settles through the usual paths, so `amount` must
     /// be less than what is still owed.
     ///
-    /// Authorises: the grant's `institution`.
+    /// Authorises: the institution's operator key in the registry. Funds
+    /// still go only to the registered payout address.
     pub fn release_partial(
         env: Env,
         grant_id: u64,
@@ -1112,7 +1137,9 @@ assert_eq!(pruned, 1);
     ) -> Result<(), EscrowError> {
         let config = Self::config(&env)?;
         let mut grant = Self::get_grant_or_err(&env, grant_id)?;
-        grant.institution.require_auth();
+        RegistryClient::new(&env, &config.registry)
+            .operator_of(&grant.institution)
+            .require_auth();
         Self::require_active(&grant)?;
         Self::require_in_range(&grant, term_index)?;
 
@@ -1572,6 +1599,74 @@ assert_eq!(escrow.get_config().dispute_window, 604_800);
         Self::config(&env)
     }
 
+    /// Starts a handover of the dispute-resolution role.
+    ///
+    /// The new admin only takes over once it calls `accept_admin`, so a
+    /// mistyped address cannot capture the role. Proposing again replaces any
+    /// pending proposal. This never touches the registry admin.
+    ///
+    /// Authorises: the current escrow `admin`.
+    pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), EscrowError> {
+        let config = Self::config(&env)?;
+        config.admin.require_auth();
+
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::bump_instance(&env);
+
+        events::AdminProposed {
+            admin: config.admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraws a pending admin proposal.
+    ///
+    /// Authorises: the current escrow `admin`.
+    pub fn cancel_admin_proposal(env: Env) -> Result<(), EscrowError> {
+        let config = Self::config(&env)?;
+        config.admin.require_auth();
+        if !env.storage().instance().has(&DataKey::PendingAdmin) {
+            return Err(EscrowError::NoPendingAdmin);
+        }
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Ok(())
+    }
+
+    /// Completes the handover: the pending admin becomes the admin.
+    ///
+    /// Authorises: the pending admin.
+    pub fn accept_admin(env: Env) -> Result<(), EscrowError> {
+        let mut config = Self::config(&env)?;
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(EscrowError::NoPendingAdmin)?;
+        pending.require_auth();
+
+        let old_admin = config.admin.clone();
+        config.admin = pending.clone();
+        env.storage().instance().set(&DataKey::Config, &config);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::bump_instance(&env);
+
+        events::AdminChanged {
+            old_admin,
+            new_admin: pending,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The admin proposed by `propose_admin`, if any.
+    pub fn pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
     /// Semver version of the escrow contract stored at initialization.
     pub fn version(env: Env) -> Result<String, EscrowError> {
         env.storage()
@@ -1638,6 +1733,78 @@ assert_eq!(escrow.next_grant_id(), 0);
             .unwrap_or(0)
     }
 
+    /// Proposes replacing this contract's code. Starts the upgrade timelock:
+    /// the proposal cannot be applied for [`UPGRADE_TIMELOCK_SECS`], so sponsors
+    /// can inspect [`Self::pending_upgrade`] and withdraw if they object. A new
+    /// proposal replaces an earlier one and restarts the clock.
+    ///
+    /// Authorises: the contract admin.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), EscrowError> {
+        Self::config(&env)?.admin.require_auth();
+        let executable_after = env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS;
+        env.storage().instance().set(
+            &DataKey::PendingUpgrade,
+            &PendingUpgrade {
+                wasm_hash: new_wasm_hash.clone(),
+                executable_after,
+            },
+        );
+        Self::bump_instance(&env);
+        events::UpgradeProposed {
+            wasm_hash: new_wasm_hash,
+            executable_after,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Withdraws the pending upgrade proposal.
+    ///
+    /// Authorises: the contract admin.
+    pub fn cancel_upgrade(env: Env) -> Result<(), EscrowError> {
+        Self::config(&env)?.admin.require_auth();
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        events::UpgradeCancelled {
+            wasm_hash: pending.wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Applies the pending upgrade once its timelock has elapsed. Only the code
+    /// changes: storage, and any tokens the contract holds, are untouched.
+    ///
+    /// Authorises: the contract admin.
+    pub fn apply_upgrade(env: Env) -> Result<(), EscrowError> {
+        Self::config(&env)?.admin.require_auth();
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(EscrowError::NoPendingUpgrade)?;
+        if env.ledger().timestamp() < pending.executable_after {
+            return Err(EscrowError::UpgradeTimelockActive);
+        }
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        events::Upgraded {
+            wasm_hash: pending.wasm_hash.clone(),
+        }
+        .publish(&env);
+        env.deployer()
+            .update_current_contract_wasm(pending.wasm_hash);
+        Ok(())
+    }
+
+    /// The pending upgrade proposal, if any.
+    pub fn pending_upgrade(env: Env) -> Option<PendingUpgrade> {
+        env.storage().instance().get(&DataKey::PendingUpgrade)
+    }
+
     /// Returns grant ids created by `sponsor` in creation order.
     ///
     /// `start` is a per-sponsor position, not a grant id: position 0 is the
@@ -1680,6 +1847,20 @@ assert_eq!(escrow.next_grant_id(), 0);
     }
 
     // ----- internal ---------------------------------------------------------
+
+    /// Fails fast unless `token_id` is a deployed contract answering the
+    /// SEP-41 metadata interface. Calling `decimals` through the `try_`
+    /// client turns a non-contract address, or a contract that is not a
+    /// token, into a typed error instead of a trap inside `transfer` after
+    /// the sponsor has authorised the grant. Stellar Asset Contracts and
+    /// other SEP-41 tokens answer `decimals`; this proves the address is a
+    /// token contract, not that the token itself is trustworthy.
+    fn validate_token(env: &Env, token_id: &Address) -> Result<(), EscrowError> {
+        match token::TokenClient::new(env, token_id).try_decimals() {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(EscrowError::InvalidToken),
+        }
+    }
 
     fn config(env: &Env) -> Result<Config, EscrowError> {
         let config: Config = env

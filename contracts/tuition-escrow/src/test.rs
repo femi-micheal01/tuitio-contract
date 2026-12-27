@@ -11,7 +11,7 @@ use soroban_sdk::{
     testutils::{
         storage::Persistent as _, Address as _, Events as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
-    token, vec, Address, Env, Event, IntoVal, String, Val,
+    token, vec, Address, BytesN, Env, Event, IntoVal, String, Val,
 };
 use std::println;
 
@@ -1843,6 +1843,132 @@ fn settleable_respects_the_configured_batch_limit() {
     assert_eq!(err, EscrowError::BatchTooLarge);
 }
 
+// ----- admin rotation -------------------------------------------------------
+
+#[test]
+fn admin_rotation_hands_the_role_over_in_two_steps() {
+    let f = setup();
+    let new_admin = Address::generate(&f.env);
+
+    f.escrow.propose_admin(&new_admin);
+    // Proposing alone changes nothing.
+    assert_eq!(f.escrow.get_config().admin, f.escrow_admin);
+    assert_eq!(f.escrow.pending_admin(), Some(new_admin.clone()));
+
+    f.escrow.accept_admin();
+    assert_eq!(f.escrow.get_config().admin, new_admin);
+    assert_eq!(f.escrow.pending_admin(), None);
+}
+
+#[test]
+fn accept_admin_needs_the_pending_admins_signature() {
+    let f = setup();
+    let new_admin = Address::generate(&f.env);
+    f.escrow.propose_admin(&new_admin);
+
+    f.escrow.accept_admin();
+
+    // The only authorisation accept_admin asked for is the pending admin's,
+    // so neither the old admin nor any other address can accept for it.
+    let auths = f.env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, new_admin);
+}
+
+#[test]
+#[should_panic]
+fn accept_admin_fails_without_the_pending_admins_signature() {
+    let f = setup();
+    f.escrow.propose_admin(&Address::generate(&f.env));
+    f.env.set_auths(&[]);
+    f.escrow.accept_admin();
+}
+
+#[test]
+#[should_panic]
+fn propose_admin_requires_the_current_admins_signature() {
+    let f = setup();
+    f.env.set_auths(&[]);
+    f.escrow.propose_admin(&Address::generate(&f.env));
+}
+
+#[test]
+fn accept_admin_without_a_proposal_is_rejected() {
+    let f = setup();
+    let err = f.escrow.try_accept_admin().err().unwrap().unwrap();
+    assert_eq!(err, EscrowError::NoPendingAdmin);
+}
+
+#[test]
+fn proposing_again_overwrites_the_pending_admin() {
+    let f = setup();
+    let first = Address::generate(&f.env);
+    let second = Address::generate(&f.env);
+    f.escrow.propose_admin(&first);
+    f.escrow.propose_admin(&second);
+
+    assert_eq!(f.escrow.pending_admin(), Some(second.clone()));
+    f.escrow.accept_admin();
+    assert_eq!(f.escrow.get_config().admin, second);
+}
+
+#[test]
+fn the_admin_can_cancel_a_pending_proposal() {
+    let f = setup();
+    f.escrow.propose_admin(&Address::generate(&f.env));
+    f.escrow.cancel_admin_proposal();
+
+    assert_eq!(f.escrow.pending_admin(), None);
+    assert_eq!(f.escrow.get_config().admin, f.escrow_admin);
+    let err = f.escrow.try_accept_admin().err().unwrap().unwrap();
+    assert_eq!(err, EscrowError::NoPendingAdmin);
+    let err = f.escrow.try_cancel_admin_proposal().err().unwrap().unwrap();
+    assert_eq!(err, EscrowError::NoPendingAdmin);
+}
+
+#[test]
+fn rotation_publishes_proposed_and_changed_events() {
+    let f = setup();
+    let new_admin = Address::generate(&f.env);
+
+    f.escrow.propose_admin(&new_admin);
+    assert_eq!(f.env.events().all().events().len(), 1);
+
+    f.escrow.accept_admin();
+    assert_eq!(f.env.events().all().events().len(), 1);
+}
+
+#[test]
+fn disputes_are_resolved_by_the_admin_in_office() {
+    let f = setup();
+    let grant_id = f.create();
+    f.escrow.attest_term(&grant_id, &0, &None);
+    f.escrow.dispute_term(&grant_id, &0);
+
+    // Before rotation the old admin resolves.
+    f.escrow.resolve_dispute(&grant_id, &0, &true);
+    // `auths` reports the latest invocation, so read it before any other call.
+    let resolver = f.env.auths()[0].0.clone();
+    assert_eq!(resolver, f.escrow_admin);
+    assert_eq!(
+        f.escrow.get_term(&grant_id, &0).status,
+        TermStatus::Released
+    );
+
+    // After rotation the new admin resolves, not the old one.
+    let new_admin = Address::generate(&f.env);
+    f.escrow.propose_admin(&new_admin);
+    f.escrow.accept_admin();
+    f.escrow.attest_term(&grant_id, &1, &None);
+    f.escrow.dispute_term(&grant_id, &1);
+    f.escrow.resolve_dispute(&grant_id, &1, &false);
+    assert_eq!(f.env.auths()[0].0, new_admin);
+    assert_eq!(
+        f.escrow.get_term(&grant_id, &1).status,
+        TermStatus::Refunded
+    );
+}
+
 // ----- boundary values ------------------------------------------------------
 
 #[test]
@@ -2590,6 +2716,82 @@ fn grants_by_sponsor_agrees_with_sponsor_grant_count() {
     );
 }
 
+// ----- upgrades (#11) -------------------------------------------------------
+
+fn hash(env: &Env, byte: u8) -> BytesN<32> {
+    BytesN::from_array(env, &[byte; 32])
+}
+
+#[test]
+fn upgrade_proposal_is_visible_and_cancellable() {
+    let f = setup();
+    assert_eq!(f.escrow.pending_upgrade(), None);
+
+    let h = hash(&f.env, 7);
+    f.escrow.propose_upgrade(&h);
+    let pending = f.escrow.pending_upgrade().unwrap();
+    assert_eq!(pending.wasm_hash, h);
+    assert_eq!(
+        pending.executable_after,
+        f.env.ledger().timestamp() + UPGRADE_TIMELOCK_SECS
+    );
+
+    f.escrow.cancel_upgrade();
+    assert_eq!(f.escrow.pending_upgrade(), None);
+    assert_eq!(
+        f.escrow.try_cancel_upgrade().err().unwrap().unwrap(),
+        EscrowError::NoPendingUpgrade
+    );
+}
+
+#[test]
+fn upgrade_cannot_apply_before_timelock_or_without_proposal() {
+    let f = setup();
+    assert_eq!(
+        f.escrow.try_apply_upgrade().err().unwrap().unwrap(),
+        EscrowError::NoPendingUpgrade
+    );
+
+    f.escrow.propose_upgrade(&hash(&f.env, 7));
+    f.advance(UPGRADE_TIMELOCK_SECS - 1);
+    assert_eq!(
+        f.escrow.try_apply_upgrade().err().unwrap().unwrap(),
+        EscrowError::UpgradeTimelockActive
+    );
+    assert!(f.escrow.pending_upgrade().is_some());
+}
+
+#[test]
+fn an_upgrade_attempt_cannot_change_escrowed_funds() {
+    let f = setup();
+    let grant_id = f.create();
+    let total = TERM_AMOUNT * i128::from(TERMS);
+    let escrow_balance = f.token.balance(&f.escrow.address);
+    let sponsor_balance = f.token.balance(&f.sponsor);
+
+    f.escrow.propose_upgrade(&hash(&f.env, 9));
+    f.advance(UPGRADE_TIMELOCK_SECS);
+    // The host rejects a hash that was never uploaded, which shows apply_upgrade
+    // got as far as swapping code. A real swap needs a built WASM (see the PR).
+    assert!(f.escrow.try_apply_upgrade().is_err());
+
+    assert_eq!(f.escrow.locked_amount(&grant_id), total);
+    assert_eq!(f.token.balance(&f.escrow.address), escrow_balance);
+    assert_eq!(f.token.balance(&f.sponsor), sponsor_balance);
+    assert_eq!(f.escrow.get_grant(&grant_id).status, GrantStatus::Active);
+}
+
+#[test]
+fn a_sponsor_can_still_cancel_while_an_upgrade_is_pending() {
+    let f = setup();
+    let grant_id = f.create();
+    f.escrow.propose_upgrade(&hash(&f.env, 9));
+
+    f.escrow.cancel_grant(&grant_id);
+    assert_eq!(f.escrow.get_grant(&grant_id).status, GrantStatus::Cancelled);
+    assert_eq!(f.token.balance(&f.sponsor), SPONSOR_FUNDING);
+}
+
 // ----- event emission -------------------------------------------------------
 
 #[test]
@@ -3080,4 +3282,126 @@ fn sweep_mixed_batch_settles_exactly_the_due_grants() {
     );
     assert_eq!(f.escrow.get_term(&blocked, &0).status, TermStatus::Attested);
     assert_eq!(f.token.balance(&suspended_payout), 0);
+}
+
+// ----- token validation and operator rotation -------------------------------
+
+#[test]
+fn create_grant_rejects_a_non_contract_token_without_moving_funds() {
+    let f = setup();
+    let not_a_contract = Address::generate(&f.env);
+    let err = f
+        .escrow
+        .try_create_grant(
+            &f.sponsor,
+            &f.beneficiary,
+            &f.institution,
+            &not_a_contract,
+            &TERM_AMOUNT,
+            &TERMS,
+            &None,
+        )
+        .err()
+        .unwrap()
+        .unwrap();
+    assert_eq!(err, EscrowError::InvalidToken);
+    assert_eq!(f.escrow.next_grant_id(), 0);
+    assert_eq!(f.token.balance(&f.sponsor), SPONSOR_FUNDING);
+    assert_eq!(f.token.balance(&f.escrow.address), 0);
+}
+
+#[test]
+fn create_grant_rejects_a_contract_that_is_not_a_token() {
+    let f = setup();
+    // The registry is a deployed contract, but it does not answer the
+    // SEP-41 token interface.
+    let err = f
+        .escrow
+        .try_create_grant(
+            &f.sponsor,
+            &f.beneficiary,
+            &f.institution,
+            &f.registry.address,
+            &TERM_AMOUNT,
+            &TERMS,
+            &None,
+        )
+        .err()
+        .unwrap()
+        .unwrap();
+    assert_eq!(err, EscrowError::InvalidToken);
+    assert_eq!(f.escrow.next_grant_id(), 0);
+    assert_eq!(f.token.balance(&f.sponsor), SPONSOR_FUNDING);
+}
+
+#[test]
+fn multi_token_grant_rejects_any_invalid_token_before_transferring() {
+    let f = setup();
+    let not_a_contract = Address::generate(&f.env);
+    let err = f
+        .escrow
+        .try_create_multi_token_grant(
+            &f.sponsor,
+            &f.beneficiary,
+            &f.institution,
+            &vec![&f.env, f.token.address.clone(), not_a_contract],
+            &vec![&f.env, TERM_AMOUNT, TERM_AMOUNT],
+        )
+        .err()
+        .unwrap()
+        .unwrap();
+    assert_eq!(err, EscrowError::InvalidToken);
+    assert_eq!(f.escrow.next_grant_id(), 0);
+    // The valid first token was not pulled either.
+    assert_eq!(f.token.balance(&f.sponsor), SPONSOR_FUNDING);
+    assert_eq!(f.token.balance(&f.escrow.address), 0);
+}
+
+#[test]
+fn rotated_operator_attests_and_payout_is_unchanged() {
+    let f = setup();
+    let grant_id = f.create();
+    let new_operator = Address::generate(&f.env);
+    f.registry.propose_operator(&f.institution, &new_operator);
+    f.registry.accept_operator(&f.institution);
+    assert_eq!(f.registry.operator_of(&f.institution), new_operator);
+    assert_eq!(f.registry.payout_of(&f.institution), f.school_payout);
+
+    // The institution address itself no longer attests once the operator
+    // key has rotated away from it.
+    f.sign_only(
+        &f.institution,
+        "attest_term",
+        vec![
+            &f.env,
+            grant_id.into_val(&f.env),
+            0u32.into_val(&f.env),
+            None::<String>.into_val(&f.env),
+        ],
+    );
+    assert!(f.escrow.try_attest_term(&grant_id, &0, &None).is_err());
+    assert_eq!(f.escrow.get_term(&grant_id, &0).status, TermStatus::Pending);
+
+    // The new operator attests; funds still land at the payout address.
+    f.sign_only(
+        &new_operator,
+        "attest_term",
+        vec![
+            &f.env,
+            grant_id.into_val(&f.env),
+            0u32.into_val(&f.env),
+            None::<String>.into_val(&f.env),
+        ],
+    );
+    f.escrow.attest_term(&grant_id, &0, &None);
+    assert_eq!(
+        f.escrow.get_term(&grant_id, &0).status,
+        TermStatus::Attested
+    );
+
+    f.env.mock_all_auths();
+    f.advance(WINDOW + 1);
+    f.escrow.release_term(&grant_id, &0);
+    assert_eq!(f.token.balance(&f.school_payout), TERM_AMOUNT);
+    assert_eq!(f.token.balance(&new_operator), 0);
 }

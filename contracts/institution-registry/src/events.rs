@@ -4,7 +4,7 @@
 //! these by topic, so the field order and topic names here are a public
 //! interface — changing them is a breaking change for downstream consumers.
 
-use soroban_sdk::{contractevent, Address, String};
+use soroban_sdk::{contractevent, Address, BytesN, String};
 
 /// An institution submitted a registration. Status is `Pending` at this point.
 #[contractevent]
@@ -93,4 +93,64 @@ pub struct RegistryInitialized {
     #[topic]
     pub admin: Address,
     pub initialized_at: u64,
+}
+
+/// The admin proposed an upgrade; it cannot apply before `executable_after`.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeProposed {
+    #[topic]
+    pub wasm_hash: BytesN<32>,
+    pub executable_after: u64,
+}
+
+/// The admin withdrew a pending upgrade proposal.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpgradeCancelled {
+    #[topic]
+    pub wasm_hash: BytesN<32>,
+}
+
+/// The contract code was replaced with the given WASM hash.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Upgraded {
+    #[topic]
+    pub wasm_hash: BytesN<32>,
+}
+
+/// An institution's operator invited another address to take over managing
+/// the record. Nothing has changed hands yet — the operator only moves once
+/// the invited address accepts, and the payout address is never touched.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorProposed {
+    #[topic]
+    pub institution: Address,
+    pub current_operator: Address,
+    pub pending_operator: Address,
+}
+
+/// An institution's operator withdrew an outstanding handover before it was
+/// accepted.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorProposalCancelled {
+    #[topic]
+    pub institution: Address,
+    pub current_operator: Address,
+    pub cancelled_operator: Address,
+}
+
+/// An institution's operator key rotated, after the incoming operator
+/// accepted. Carries both addresses so indexers and auditors can track who
+/// manages the record; the payout address is unchanged by this event.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorChanged {
+    #[topic]
+    pub institution: Address,
+    pub old_operator: Address,
+    pub new_operator: Address,
 }

@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, String};
+use soroban_sdk::{contracttype, Address, BytesN, String};
 
 /// Lifecycle of a registered institution.
 ///
@@ -17,7 +17,12 @@ pub enum InstitutionStatus {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Institution {
-    /// Address controlling this record. Authorises payout changes.
+    /// Operator key managing this record, distinct from `payout`. Authorises
+    /// payout and contact changes and, through the escrow, term attestation.
+    /// Starts as the registering address and rotates through the two-step
+    /// `propose_operator` / `accept_operator` handover. The field keeps its
+    /// original name so records stored before operator rotation existed
+    /// still decode.
     pub admin: Address,
     /// Address that actually receives tuition transfers.
     pub payout: Address,
@@ -56,6 +61,11 @@ pub enum DataKey {
     /// Institution address by registration position, so the registry can be
     /// walked without loading every record.
     InstitutionAt(u32),
+    /// Upgrade proposed by the admin and awaiting its timelock.
+    PendingUpgrade,
+    /// Address invited to become an institution's operator, pending its
+    /// acceptance. Keyed by institution so handovers are independent.
+    PendingOperator(Address),
 }
 
 /// Headline counters for the registry, returned by a single view call.
@@ -77,3 +87,13 @@ pub const COUNTRY_LEN: u32 = 2;
 pub const MAX_PAGE: u32 = 100;
 /// Maximum accepted length for each institution contact field, in bytes.
 pub const MAX_CONTACT_LEN: u32 = 128;
+
+/// An upgrade the admin has proposed but not yet applied. It cannot apply
+/// before `executable_after`, which gives sponsors time to withdraw.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingUpgrade {
+    pub wasm_hash: BytesN<32>,
+    /// Earliest ledger timestamp at which `apply_upgrade` may run.
+    pub executable_after: u64,
+}
